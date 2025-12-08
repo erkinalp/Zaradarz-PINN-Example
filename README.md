@@ -2,7 +2,9 @@
 
 A simple PyTorch implementation of a Physics-Informed Neural Network (PINN) to solve a first-order pharmacokinetic ODE. This project demonstrates how to enforce physical laws (differential equations) directly into the loss function of a neural network.
 
-<video src="workflow.mp4" width="100%" autoplay loop muted playsinline></video>
+<p align="center">
+  <img src="workflow.png" width="100%">
+</p>
 
 ## Problem Setup
 
