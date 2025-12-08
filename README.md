@@ -13,9 +13,10 @@ $$
 $$
 
 Subject to the initial condition:
+
 $$
 C(0) = C_0
-$$
+$$ 
 
 Where:
 - $C(t)$ is the drug concentration at time $t$.
