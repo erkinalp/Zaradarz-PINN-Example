@@ -1,10 +1,32 @@
+# SPDX-License-Identifier: MIT
+#
+# Copyright (c) 2025 Zara Dar
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following restrictions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.optim as optim
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
-
+from typing import Tuple, Dict, List, Any
+from muon import SingleDeviceMuonWithAuxAdam
 
 # -------------------------------
 # Problem setup: dC/dt = -k C
@@ -14,8 +36,20 @@ torch.manual_seed(42)
 np.random.seed(42)
 
 
+def get_device() -> torch.device:
+    """Returns the best available device (CUDA, MPS, or CPU)."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 class DrugPINN(nn.Module):
-    def __init__(self, hidden_layers=(32, 32, 32)):
+    """
+    Physics-Informed Neural Network to solve the drug concentration decay problem.
+    """
+    def __init__(self, hidden_layers: Tuple[int, ...] = (32, 32, 32)):
         super().__init__()
         layers = []
         in_features = 1
@@ -28,50 +62,76 @@ class DrugPINN(nn.Module):
         self.apply(self._init_weights)
 
     @staticmethod
-    def _init_weights(m):
+    def _init_weights(m: nn.Module):
         if isinstance(m, nn.Linear):
             nn.init.xavier_uniform_(m.weight)
             nn.init.zeros_(m.bias)
 
-    def forward(self, t):
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
         return self.net(t)
 
 
-def true_solution(t, C0, k):
+def true_solution(t: np.ndarray, C0: float, k: float) -> np.ndarray:
+    """Computes the analytical solution C(t) = C0 * exp(-k * t)."""
     return C0 * np.exp(-k * t)
 
 
 def train_drug_pinn(
-    # Number of optimization steps
-    epochs=4000,
-    # Number of collocation points per epoch
-    M=128,
-    # C0: initial plasma concentration in mg/L (10 mg/L is a typical
-    # therapeutic level for several small‑molecule drugs)
-    C0=10.0,
-    # k: elimination rate constant in 1/hour. 0.1 1/h corresponds to a
-    # half‑life t_half ≈ ln(2)/k ≈ 6.9 hours, which is common for many
-    # medications.
-    k=0.1,
-    lam_bc=10.0,
-    # Time horizon in hours
-    t_max=24.0,
-    lr=1e-3,
-):
-    device = torch.device("cpu") # use GPU if you have one :-)
+    epochs: int = 4000,
+    M: int = 128,
+    C0: float = 10.0,
+    k: float = 0.1,
+    lam_bc: float = 10.0,
+    t_max: float = 24.0,
+    lr: float = 1e-3,
+) -> Tuple[DrugPINN, np.ndarray, Dict[str, Any]]:
+    """
+    Trains the PINN model using the Muon optimizer for hidden weights and Adam for others.
+
+    Args:
+        epochs: Number of optimization steps.
+        M: Number of collocation points per epoch.
+        C0: Initial plasma concentration (mg/L).
+        k: Elimination rate constant (1/hour).
+        lam_bc: Weight for boundary condition loss.
+        t_max: Time horizon in hours.
+        lr: Learning rate for the Adam component (auxiliary). Muon uses its own default (0.02).
+
+    Returns:
+        The trained model, loss history array, and configuration dictionary.
+    """
+    device = get_device()
+    print(f"Using device: {device}")
+
     model = DrugPINN().to(device)
-    optimizer = optim.Adam(model.parameters(), lr=lr)
+
+    # Split parameters for Muon (matrices) and Adam (vectors/scalars)
+    # Muon is for 2D parameters (weights of Linear layers)
+    # Adam is for 1D parameters (biases) or others
+    muon_params = []
+    adam_params = []
+
+    for name, param in model.named_parameters():
+        if param.ndim >= 2:
+            muon_params.append(param)
+        else:
+            adam_params.append(param)
+
+    # Configure the MuonWithAuxAdam optimizer
+    # We use the provided lr for the Adam part to match original semantics as close as possible for non-matrix params.
+    # We use Muon's default 0.02 for the matrix params as it's the standard for that optimizer.
+    param_groups = [
+        dict(params=muon_params, use_muon=True, lr=0.02, weight_decay=0.0),
+        dict(params=adam_params, use_muon=False, lr=lr, weight_decay=0.0)
+    ]
+
+    optimizer = SingleDeviceMuonWithAuxAdam(param_groups)
 
     loss_history = []
 
     # Fixed BC point at t = 0
-    t_bc = torch.zeros((1, 1), dtype=torch.float32, device=device)
     C0_tensor = torch.full((1, 1), float(C0), dtype=torch.float32, device=device)
 
-    # Normalize time for the network input: t_norm in [0, 1]
-    # We must adjust the derivative: dC/dt = (dC/dt_norm) * (dt_norm/dt)
-    # dt_norm/dt = 1/t_max
-    
     for epoch in range(epochs):
         optimizer.zero_grad()
 
@@ -79,12 +139,11 @@ def train_drug_pinn(
         t_colloc = torch.rand((M, 1), dtype=torch.float32, device=device) * t_max
         t_colloc.requires_grad_(True)
         
-        # Normalize input for the model
+        # Normalize input for the model: t_norm in [0, 1]
         t_norm = t_colloc / t_max
         C_pred = model(t_norm)
 
-        # Compute gradient w.r.t. t_colloc (using chain rule implicitly via autograd if we used t_colloc in graph)
-        # However, it's cleaner to compute grad w.r.t t_norm and scale manually
+        # Compute gradient w.r.t. t_norm
         dC_dt_norm = torch.autograd.grad(
             C_pred,
             t_norm,
@@ -92,6 +151,7 @@ def train_drug_pinn(
             create_graph=True,
         )[0]
         
+        # dC/dt = (dC/dt_norm) * (dt_norm/dt) = dC_dt_norm * (1/t_max)
         dCdt = dC_dt_norm * (1.0 / t_max)
 
         # Physics residual: dC/dt + k C = 0
@@ -122,7 +182,8 @@ def train_drug_pinn(
     )
 
 
-def plot_loss(loss_history, filename="drug_pinn_loss.png"):
+def plot_loss(loss_history: np.ndarray, filename: str = "drug_pinn_loss.png") -> None:
+    """Plots the training loss history."""
     plt.rcParams.update({"font.size": 18})
 
     fig, ax = plt.subplots(figsize=(8, 5))
@@ -142,28 +203,27 @@ def plot_loss(loss_history, filename="drug_pinn_loss.png"):
 
 
 def create_animation(
-    model,
-    config,
-    filename="drug_pinn_concentration.gif",
-    duration_seconds=5.0,
-    fps=25,
-):
+    model: nn.Module,
+    config: Dict[str, Any],
+    filename: str = "drug_pinn_concentration.gif",
+    duration_seconds: float = 5.0,
+    fps: int = 25,
+) -> None:
+    """Creates an animation of the drug concentration prediction vs ground truth."""
     C0 = config["C0"]
     k = config["k"]
     t_max = config["t_max"]
 
-    device = torch.device("cpu")
+    device = next(model.parameters()).device
     model.eval()
 
     # Time grid for evaluation
     t_np = np.linspace(0.0, t_max, 200)
-    # Normalize time for inference!
+    # Normalize time for inference
     t_norm = torch.tensor(t_np.reshape(-1, 1) / t_max, dtype=torch.float32, device=device)
 
     with torch.no_grad():
         C_pred_np = model(t_norm).cpu().numpy().flatten()
-
-    C_true_np = true_solution(t_np, C0, k)
 
     # Ground truth scatter points (static)
     t_gt = np.linspace(0.0, t_max, 25)
@@ -238,5 +298,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
